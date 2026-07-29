@@ -58,7 +58,28 @@ tts --install-agent
 
 This also prompts for the Accessibility permission that Escape-to-stop needs. Approve it, or add the
 interpreter path it prints under System Settings → Privacy & Security → Accessibility, then rerun
-`tts --install-agent` to restart the daemon. Everything except Escape works without that permission.
+`tts --install-agent`. Everything except Escape works without that permission.
+
+Rerunning matters: macOS decides a process's Accessibility rights when it starts, so a grant does
+nothing for a daemon that is already running. `tts --status` tells you whether the tap is actually
+live, which is the only reliable check — a lost grant fails silently.
+
+### Why the daemon has its own interpreter
+
+macOS grants Accessibility to a *binary*, and in a uv tool venv `bin/python` is a symlink to uv's
+shared managed CPython. TCC resolves that symlink, so approving the daemon the obvious way would hand
+keyboard-observation rights to every uv tool and virtualenv built on the same interpreter — the entry
+in the Accessibility list would just read `python3.11`.
+
+So `--install-agent` copies the interpreter to `tts-daemon-python` inside the tool venv and re-signs
+it with its own identity. It gets its own entry in the Accessibility list, and revoking it affects
+nothing else. The copy lives in the venv's `bin/` because that is how CPython locates its standard
+library (via `pyvenv.cfg` one level up), with `libpython` symlinked into the venv's `lib/` because
+the interpreter loads it from a path relative to itself.
+
+A `uv tool upgrade` replaces the venv and takes the copy with it; rerun `tts --install-agent` to
+recreate it. The copy's code hash changes when the base interpreter does, so that also means
+re-approving.
 
 The daemon costs roughly 400MB of resident memory to keep the model loaded. If you would rather not
 pay that, skip `--install-agent`: the first `tts` invocation starts the daemon on demand, and you can

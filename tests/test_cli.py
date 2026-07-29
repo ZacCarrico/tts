@@ -112,18 +112,46 @@ def test_daemon_flag_runs_the_daemon():
         daemon_main.assert_called_once()
 
 
-def test_install_agent_installs_and_reports():
-    with mock.patch("tts.cli.agent.install", return_value="/tmp/x.plist"), \
-         mock.patch("tts.cli.has_listen_access", return_value=True):
+_INSTALLED = ("/tmp/x.plist", "/tmp/venv/bin/tts-daemon-python")
+
+
+def test_install_agent_restarts_the_daemon_once_access_is_granted():
+    """A grant only applies to a process started after it."""
+    with mock.patch("tts.cli.agent.install", return_value=_INSTALLED), \
+         mock.patch("tts.cli.agent.has_access", return_value=True) as access, \
+         mock.patch("tts.cli.agent.restart") as restart, \
+         mock.patch("tts.cli._daemon_escape_state", return_value=True):
         assert main(["--install-agent"]) == 0
+        access.assert_called_once_with(_INSTALLED[1])
+        restart.assert_called_once()
+
+
+def test_escape_state_comes_from_the_daemon_not_a_local_preflight():
+    from tts.cli import _daemon_escape_state
+
+    with mock.patch("tts.cli.client.wait_until_ready", return_value=True), \
+         mock.patch(
+             "tts.cli.client.request", return_value={"ok": True, "escape": True}
+         ) as request:
+        assert _daemon_escape_state() is True
+        assert request.call_args.args[0] == {"cmd": "ping"}
+
+
+def test_escape_state_is_false_when_the_daemon_never_comes_up():
+    from tts.cli import _daemon_escape_state
+
+    with mock.patch("tts.cli.client.wait_until_ready", return_value=False):
+        assert _daemon_escape_state() is False
 
 
 def test_install_agent_prompts_for_accessibility_when_missing():
-    with mock.patch("tts.cli.agent.install", return_value="/tmp/x.plist"), \
-         mock.patch("tts.cli.has_listen_access", return_value=False), \
-         mock.patch("tts.cli.request_listen_access") as ask:
+    with mock.patch("tts.cli.agent.install", return_value=_INSTALLED), \
+         mock.patch("tts.cli.agent.has_access", return_value=False), \
+         mock.patch("tts.cli.agent.request_access") as ask, \
+         mock.patch("tts.cli.agent.restart") as restart:
         assert main(["--install-agent"]) == 0
-        ask.assert_called_once()
+        ask.assert_called_once_with(_INSTALLED[1])
+        restart.assert_not_called()
 
 
 def test_install_agent_failure_returns_1():

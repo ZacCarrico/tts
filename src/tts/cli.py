@@ -5,7 +5,6 @@ import sys
 
 from tts import agent, client, daemon
 from tts.clipboard import ClipboardError, read_clipboard
-from tts.escape import has_listen_access, request_listen_access
 from tts.ipc import LOG_PATH, IPCError
 from tts.summarize import SummarizeError, summarize
 from tts.synth import DEFAULT_SPEED, DEFAULT_VOICE, Synthesizer, SynthError
@@ -79,20 +78,44 @@ def _parse_args(argv):
 
 def _install_agent() -> int:
     try:
-        path = agent.install()
+        path, python = agent.install()
     except RuntimeError as exc:
         print(f"tts: {exc}", file=sys.stderr)
         return 1
     print(f"installed {path}")
-    if not has_listen_access():
-        request_listen_access()
-        print(
-            "Escape-to-stop needs Accessibility. Approve the prompt, or add\n"
-            f"  {sys.executable}\n"
-            "under System Settings > Privacy & Security > Accessibility, then rerun\n"
-            "  tts --install-agent"
-        )
+    print(f"daemon interpreter: {python}")
+
+    if agent.has_access(python):
+        # A grant only takes effect for a process started after it, so the
+        # daemon launchctl just started may still be running without it.
+        agent.restart()
+        print(f"escape-to-stop: {'on' if _daemon_escape_state() else 'off'}")
+        return 0
+
+    agent.request_access(python)
+    print(
+        f"\nEscape-to-stop needs Accessibility for {agent.INTERPRETER_NAME}.\n"
+        "Approve the prompt, or add this path under\n"
+        "System Settings > Privacy & Security > Accessibility:\n"
+        f"  {python}\n"
+        "Then rerun `tts --install-agent`. Everything else already works."
+    )
     return 0
+
+
+def _daemon_escape_state() -> bool:
+    """Ask the daemon whether its tap is live.
+
+    More trustworthy than preflighting here: macOS can attribute a permission
+    check to the terminal that launched this command rather than to the binary
+    being asked about, and the daemon is the process that actually matters.
+    """
+    if not client.wait_until_ready(client.STARTUP_TIMEOUT):
+        return False
+    try:
+        return bool(client.request({"cmd": "ping"}, autostart=False).get("escape"))
+    except IPCError:
+        return False
 
 
 def _status() -> int:

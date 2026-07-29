@@ -45,6 +45,16 @@ Speech now comes from a resident daemon that streams chunk by chunk. Time to fir
   disables a slow tap and a disabled consuming tap would swallow Escape without acting on it.
 - Playback stays on `afplay` per chunk rather than a CoreAudio queue: process spawn is ~50ms against
   chunks that are seconds long, and killing a process is a reliable way to stop instantly.
+- The daemon runs under its own copy of the interpreter, re-signed with a distinct identity. macOS
+  grants Accessibility per binary, and a uv tool venv's `bin/python` is a symlink to uv's shared
+  managed CPython, so the naive approach grants keyboard access to every uv tool and virtualenv on
+  that interpreter. The copy has to sit in the venv's `bin/` for `pyvenv.cfg` stdlib resolution, with
+  `libpython` symlinked into the venv's `lib/`.
+- `--install-agent` reports Escape state by asking the running daemon rather than preflighting
+  locally: macOS can attribute a permission check to the terminal that launched the command instead
+  of to the binary being asked about.
+- `launchctl bootout` returns before teardown finishes, so install waits for the service to
+  disappear and retries `bootstrap`, which otherwise fails with a bare I/O error.
 
 ## Ideas
 - Rewind / skip-back-a-sentence while playing, now that chunks are addressable.
