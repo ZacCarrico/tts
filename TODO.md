@@ -1,8 +1,7 @@
 # TODO
 
-## Now
-- [ ] Clipboard-to-speech CLI (`tts`) — read clipboard, strip markdown, speak with local Kokoro.
-      See `docs/superpowers/specs/2026-07-28-clipboard-tts-design.md`.
+## Done: clipboard-to-speech CLI
+- [x] `tts` — read clipboard, strip markdown, speak with local Kokoro.
 
 ## Done: `--summarize` mode
 Summarize before speaking, instead of reading verbatim. Implemented in `src/tts/summarize.py`.
