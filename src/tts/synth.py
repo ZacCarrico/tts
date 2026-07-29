@@ -37,12 +37,15 @@ class Synthesizer:
         from kokoro_onnx import Kokoro  # lazy: keep --help / arg errors fast
         import soundfile as sf
 
-        kokoro = Kokoro(self.model_path, self.voices_path)
-        samples, sample_rate = kokoro.create(
-            text, voice=self.voice, speed=self.speed, lang="en-us"
-        )
+        try:
+            kokoro = Kokoro(self.model_path, self.voices_path)
+            samples, sample_rate = kokoro.create(
+                text, voice=self.voice, speed=self.speed, lang="en-us"
+            )
+        except Exception as exc:  # kokoro raises assorted library errors
+            raise SynthError(f"synthesis failed: {exc}") from exc
 
-        fd, wav_path = tempfile.mkstemp(suffix=".wav", dir="/tmp")
+        fd, wav_path = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         try:
             sf.write(wav_path, samples, sample_rate)
