@@ -137,6 +137,7 @@ Bind a system-wide key to speak the clipboard from any app, using
 Copy text anywhere and press the hotkey, and press Escape to stop. To change the key or command, edit
 `skhdrc` and rerun `skhd --restart-service`.
 
-## Roadmap
+## Roadmap and history
 
-See `TODO.md`.
+`TODO.md` has the roadmap and the reasoning behind the design. `LOGS.md` has the measurements and the
+things that only turned up by running it for real.
