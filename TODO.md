@@ -18,3 +18,34 @@ Summarize before speaking, instead of reading verbatim. Implemented in `src/tts/
   (`trafilatura` / `readability-lxml` / `httpx`) is pulled in. The headless call runs with
   `--permission-mode bypassPermissions` so tool use never blocks on a prompt that can't appear.
 - Prompt asks for one or two spoken-style sentences, plain prose only.
+
+## Done: Escape-to-stop, and low-latency playback
+Speech now comes from a resident daemon that streams chunk by chunk. Time to first audio on a
+2,300-character clipboard went from 16.4s to 0.45s.
+
+- [x] Resident daemon (`src/tts/daemon.py`) holding the Kokoro model in memory, kept alive by a
+      LaunchAgent (`tts --install-agent`).
+- [x] Chunked streaming (`src/tts/chunk.py`, `src/tts/player.py`) so chunk N+1 synthesizes while
+      chunk N plays.
+- [x] Escape stops playback (`src/tts/escape.py`), plus `tts --stop`.
+
+### Decisions made
+- The three wins are independent and all needed: the daemon removes the 310MB model load, warming
+  removes the first-synthesis penalty, and streaming removes the "synthesize the whole article
+  first" wait, which dominates everything else on long text.
+- The first chunk is deliberately short (~120 chars) and later chunks are larger. Short chunks start
+  fast; large chunks synthesize more efficiently and give Kokoro more context for prosody, and by
+  then there is already audio playing to hide the cost.
+- Escape is caught with a Quartz event tap, armed only while speech is playing. Idle, the daemon
+  observes no keystrokes at all.
+- The tap consumes Escape rather than passing it through. The usual case is speech playing over a
+  terminal that also treats Escape as "cancel", and one press should not do both; consuming it makes
+  the first press stop the audio and the second reach the app. `TTS_ESCAPE_PASSTHROUGH=1` opts out.
+- The tap callback dispatches the stop to another thread and returns immediately, because macOS
+  disables a slow tap and a disabled consuming tap would swallow Escape without acting on it.
+- Playback stays on `afplay` per chunk rather than a CoreAudio queue: process spawn is ~50ms against
+  chunks that are seconds long, and killing a process is a reliable way to stop instantly.
+
+## Ideas
+- Rewind / skip-back-a-sentence while playing, now that chunks are addressable.
+- Pause and resume, rather than only stop.

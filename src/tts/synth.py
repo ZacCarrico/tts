@@ -31,17 +31,54 @@ class Synthesizer:
         self.voices_path = voices_path
         self.voice = voice
         self.speed = speed
+        self._kokoro = None
 
-    def speak(self, text: str) -> None:
-        """Synthesize text and play it. Blocks until playback finishes."""
-        from kokoro_onnx import Kokoro  # lazy: keep --help / arg errors fast
+    def _model(self):
+        """Return the Kokoro model, loading it at most once per process.
+
+        Loading re-reads a 310MB ONNX file and rebuilds the runtime session, so
+        doing it per utterance was most of the startup delay. The daemon holds
+        one Synthesizer for its lifetime and pays this once.
+        """
+        if self._kokoro is None:
+            from kokoro_onnx import Kokoro  # lazy: keep --help / arg errors fast
+
+            try:
+                self._kokoro = Kokoro(self.model_path, self.voices_path)
+            except Exception as exc:  # kokoro raises assorted library errors
+                raise SynthError(f"loading Kokoro failed: {exc}") from exc
+        return self._kokoro
+
+    def warm(self) -> None:
+        """Load the model and run a throwaway synthesis.
+
+        The first create() call is ~3x slower than later ones while the runtime
+        allocates its arenas, so the daemon absorbs that at startup instead of
+        on the first hotkey press.
+        """
+        try:
+            self._model().create(".", voice=self.voice, speed=self.speed, lang="en-us")
+        except SynthError:
+            raise
+        except Exception as exc:  # kokoro raises assorted library errors
+            raise SynthError(f"warm-up failed: {exc}") from exc
+
+    def synth_wav(self, text: str, voice=None, speed=None) -> str:
+        """Synthesize text to a temp wav file and return its path.
+
+        The caller owns the file and is responsible for deleting it.
+        """
         import soundfile as sf
 
         try:
-            kokoro = Kokoro(self.model_path, self.voices_path)
-            samples, sample_rate = kokoro.create(
-                text, voice=self.voice, speed=self.speed, lang="en-us"
+            samples, sample_rate = self._model().create(
+                text,
+                voice=voice or self.voice,
+                speed=speed or self.speed,
+                lang="en-us",
             )
+        except SynthError:
+            raise
         except Exception as exc:  # kokoro raises assorted library errors
             raise SynthError(f"synthesis failed: {exc}") from exc
 
@@ -49,11 +86,24 @@ class Synthesizer:
         os.close(fd)
         try:
             sf.write(wav_path, samples, sample_rate)
+        except Exception as exc:
+            _unlink(wav_path)
+            raise SynthError(f"writing audio failed: {exc}") from exc
+        return wav_path
+
+    def speak(self, text: str) -> None:
+        """Synthesize text and play it. Blocks until playback finishes."""
+        wav_path = self.synth_wav(text)
+        try:
             subprocess.run(["afplay", wav_path], check=True)
         except (subprocess.CalledProcessError, FileNotFoundError) as exc:
             raise SynthError(f"playback failed: {exc}") from exc
         finally:
-            try:
-                os.unlink(wav_path)
-            except OSError:
-                pass
+            _unlink(wav_path)
+
+
+def _unlink(path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass

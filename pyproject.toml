@@ -5,6 +5,7 @@ description = "Speak the clipboard aloud with local Kokoro TTS"
 requires-python = ">=3.10"
 dependencies = [
     "kokoro-onnx",
+    "pyobjc-framework-quartz>=12.2.1",
     "soundfile",
 ]
 

@@ -13,12 +13,60 @@ uv tool install .
 ```bash
 tts                      # speak whatever is on the clipboard
 tts --summarize          # summarize the clipboard (or a copied URL's page), then speak
+tts --stop               # stop speech that is playing (Escape does this too)
 tts --voice af_heart     # override the voice
 tts --speed 1.15         # override the speed
+tts --status             # is the daemon up, and is Escape-to-stop active?
 ```
 
 Kokoro model files are read from `~/.claude/tts/models/` by default; override with the
 `KOKORO_MODEL` and `KOKORO_VOICES` environment variables.
+
+## Stopping speech
+
+Press **Escape** while it is talking. Escape is only intercepted for as long as speech is actually
+playing; the rest of the time the daemon is not watching the keyboard at all.
+
+While speaking, Escape is *consumed* rather than passed through, so a single press does not both
+silence the speech and cancel whatever your focused app was doing. It layers instead: first press
+stops the audio, second press reaches the app as normal. That matters when the speech is playing over
+a terminal running something that treats Escape as "interrupt". Set `TTS_ESCAPE_PASSTHROUGH=1` if you
+would rather Escape be observed without being consumed.
+
+`tts --stop` does the same thing from a script or a second hotkey, and needs no permissions.
+
+## The daemon
+
+Speech is synthesized by a resident daemon rather than by the `tts` process itself. Kokoro is a 310MB
+model, and loading it plus building the runtime session took over a second on every single press —
+the daemon pays that once, at login, and each press becomes a few bytes over a unix socket.
+
+It also streams: text is split into chunks, and each chunk plays while the next one is still being
+synthesized, so time-to-first-audio barely moves as the input grows.
+
+| Speaking a 2,300-character clipboard | Time before you hear anything |
+|---|---|
+| Cold process, whole text synthesized up front (the old behavior) | 16.4s |
+| Warm daemon, whole text synthesized up front | 15.5s |
+| Warm daemon, streamed by chunk | **0.45s** |
+
+Install the LaunchAgent so the daemon starts at login and stays resident:
+
+```bash
+tts --install-agent
+```
+
+This also prompts for the Accessibility permission that Escape-to-stop needs. Approve it, or add the
+interpreter path it prints under System Settings → Privacy & Security → Accessibility, then rerun
+`tts --install-agent` to restart the daemon. Everything except Escape works without that permission.
+
+The daemon costs roughly 400MB of resident memory to keep the model loaded. If you would rather not
+pay that, skip `--install-agent`: the first `tts` invocation starts the daemon on demand, and you can
+remove it with `tts --uninstall-agent`. `tts --no-daemon` synthesizes in-process and skips the daemon
+entirely, at the cost of the old startup delay and no Escape support.
+
+Logs are at `~/.claude/tts/daemon.log`, and the socket is `~/.claude/tts/daemon.sock` (mode 600 —
+clipboard contents pass through it).
 
 ## Summarize mode
 
@@ -65,8 +113,8 @@ Bind a system-wide key to speak the clipboard from any app, using
 
    Then reload: `skhd --restart-service`.
 
-Copy text anywhere and press the hotkey. The first press after a while has a short pause while the
-Kokoro model loads. To change the key or command, edit `skhdrc` and rerun `skhd --restart-service`.
+Copy text anywhere and press the hotkey, and press Escape to stop. To change the key or command, edit
+`skhdrc` and rerun `skhd --restart-service`.
 
 ## Roadmap
 

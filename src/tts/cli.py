@@ -3,7 +3,10 @@
 import argparse
 import sys
 
+from tts import agent, client, daemon
 from tts.clipboard import ClipboardError, read_clipboard
+from tts.escape import has_listen_access, request_listen_access
+from tts.ipc import LOG_PATH, IPCError
 from tts.summarize import SummarizeError, summarize
 from tts.synth import DEFAULT_SPEED, DEFAULT_VOICE, Synthesizer, SynthError
 from tts.text import strip_markdown
@@ -12,15 +15,27 @@ EMPTY_FALLBACK = "Nothing on the clipboard to read"
 SUMMARIZE_FALLBACK = "Could not summarize the clipboard"
 
 
-def _speak_best_effort(synth, message):
-    """Speak a short status line, ignoring synthesis failures.
+def _speak(text, voice, speed, direct):
+    """Speak via the daemon, or in this process when the daemon is opted out."""
+    if direct:
+        Synthesizer(voice=voice, speed=speed).speak(text)
+        return
+    reply = client.request(
+        {"cmd": "speak", "text": text, "voice": voice, "speed": speed}
+    )
+    if not reply.get("ok"):
+        raise SynthError(reply.get("error", "daemon refused the request"))
+
+
+def _speak_best_effort(text, voice, speed, direct):
+    """Speak a short status line, ignoring any failure.
 
     Used for audible fallbacks (empty clipboard, summarize failure) where the
     tool is triggered by a global hotkey with no terminal in view.
     """
     try:
-        synth.speak(message)
-    except SynthError:
+        _speak(text, voice, speed, direct)
+    except (SynthError, IPCError):
         pass
 
 
@@ -37,21 +52,85 @@ def _parse_args(argv):
         action="store_true",
         help="summarize the clipboard (or a copied URL's page) before speaking",
     )
+    parser.add_argument(
+        "--stop", action="store_true", help="stop speech that is currently playing"
+    )
+    parser.add_argument(
+        "--no-daemon",
+        action="store_true",
+        help="synthesize in this process instead of the daemon (slower to start)",
+    )
+    parser.add_argument(
+        "--daemon", action="store_true", help="run the daemon in the foreground"
+    )
+    parser.add_argument(
+        "--status", action="store_true", help="report whether the daemon is running"
+    )
+    parser.add_argument(
+        "--install-agent",
+        action="store_true",
+        help="install and start the LaunchAgent that keeps the daemon resident",
+    )
+    parser.add_argument(
+        "--uninstall-agent", action="store_true", help="remove the LaunchAgent"
+    )
     return parser.parse_args(argv)
+
+
+def _install_agent() -> int:
+    try:
+        path = agent.install()
+    except RuntimeError as exc:
+        print(f"tts: {exc}", file=sys.stderr)
+        return 1
+    print(f"installed {path}")
+    if not has_listen_access():
+        request_listen_access()
+        print(
+            "Escape-to-stop needs Accessibility. Approve the prompt, or add\n"
+            f"  {sys.executable}\n"
+            "under System Settings > Privacy & Security > Accessibility, then rerun\n"
+            "  tts --install-agent"
+        )
+    return 0
+
+
+def _status() -> int:
+    if not client.is_running():
+        print(f"daemon: not running (log: {LOG_PATH})")
+        return 1
+    escape = client.request({"cmd": "ping"}, autostart=False).get("escape")
+    print(f"daemon: running, escape-to-stop {'on' if escape else 'off'}")
+    return 0
+
+
+def _stop() -> int:
+    try:
+        client.request({"cmd": "stop"}, autostart=False, timeout=5.0)
+    except IPCError:
+        pass  # nothing listening means nothing to stop
+    return 0
 
 
 def main(argv=None) -> int:
     args = _parse_args(argv if argv is not None else sys.argv[1:])
 
+    if args.daemon:
+        return daemon.main()
+    if args.install_agent:
+        return _install_agent()
+    if args.uninstall_agent:
+        agent.uninstall()
+        print("removed the LaunchAgent")
+        return 0
+    if args.status:
+        return _status()
+    if args.stop:
+        return _stop()
+
     try:
         raw = read_clipboard()
     except ClipboardError as exc:
-        print(f"tts: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        synth = Synthesizer(voice=args.voice, speed=args.speed)
-    except SynthError as exc:
         print(f"tts: {exc}", file=sys.stderr)
         return 1
 
@@ -62,19 +141,21 @@ def main(argv=None) -> int:
             raw = summarize(raw)
         except SummarizeError as exc:
             print(f"tts: {exc}", file=sys.stderr)
-            _speak_best_effort(synth, SUMMARIZE_FALLBACK)
+            _speak_best_effort(
+                SUMMARIZE_FALLBACK, args.voice, args.speed, args.no_daemon
+            )
             return 1
 
     text = strip_markdown(raw)
 
     if not text:
-        _speak_best_effort(synth, EMPTY_FALLBACK)
+        _speak_best_effort(EMPTY_FALLBACK, args.voice, args.speed, args.no_daemon)
         print(f"tts: {EMPTY_FALLBACK.lower()}", file=sys.stderr)
         return 1
 
     try:
-        synth.speak(text)
-    except SynthError as exc:
+        _speak(text, args.voice, args.speed, args.no_daemon)
+    except (SynthError, IPCError) as exc:
         print(f"tts: {exc}", file=sys.stderr)
         return 1
     return 0
