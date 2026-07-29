@@ -39,3 +39,19 @@ def test_bare_url_becomes_link_word():
 
 def test_absolute_path_becomes_basename():
     assert strip_markdown("open /Users/zac/notes/report.txt please") == "open report.txt please"
+
+
+def test_slash_separated_numbers_unchanged():
+    assert strip_markdown("meet on 2026/07/28 at noon") == "meet on 2026/07/28 at noon"
+
+
+def test_ratio_unchanged():
+    assert strip_markdown("a 10/20/30 split") == "a 10/20/30 split"
+
+
+def test_snake_case_identifier_unchanged():
+    assert strip_markdown("call load_config_file now") == "call load_config_file now"
+
+
+def test_underscore_emphasis_still_stripped():
+    assert strip_markdown("this is _important_ ok") == "this is important ok"
