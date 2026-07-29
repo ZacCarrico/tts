@@ -42,6 +42,7 @@ def main(argv=None) -> int:
         try:
             synth.speak(EMPTY_FALLBACK)
         except SynthError:
+            # best-effort: still report + exit 1 even if the fallback can't be spoken
             pass
         print(f"tts: {EMPTY_FALLBACK.lower()}", file=sys.stderr)
         return 1
