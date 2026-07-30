@@ -1,6 +1,7 @@
 # tts
 
-Speak the macOS clipboard aloud with local Kokoro TTS. Fully offline.
+Speak the macOS clipboard, or the last Claude Code response, aloud with local Kokoro TTS. Fully
+offline (except `--summarize`, which shells out to `claude`).
 
 ## Install
 
@@ -13,6 +14,8 @@ uv tool install .
 ```bash
 tts                      # speak whatever is on the clipboard
 tts --summarize          # summarize the clipboard (or a copied URL's page), then speak
+tts --claude             # speak the last Claude Code response in this tmux pane
+tts --claude-summary     # speak just that response's spoken-summary block
 tts --stop               # stop speech that is playing (Escape does this too)
 tts --voice af_heart     # override the voice
 tts --speed 1.15         # override the speed
@@ -105,6 +108,74 @@ has no terminal to answer a tool-permission prompt; the call only ever reads and
 `claude` on your `PATH` and signed in — there is no fallback to reading the clipboard verbatim if the
 summary fails, it just reports the error (and speaks a short failure line, since the tool is usually
 driven by a hotkey with no terminal in view).
+
+## Claude Code
+
+`tts --claude` reads back the last response from the Claude Code session running in your tmux pane,
+and `tts --claude-summary` reads only the short spoken recap. Set it all up with:
+
+```bash
+tts --install-claude
+tmux source-file ~/.tmux.conf
+```
+
+That binds `prefix + V` (whole response) and `prefix + S` (summary only), and Escape stops playback
+as usual — the daemon's key tap is system-wide, so there is no tmux binding to arm or disarm.
+
+It touches three pieces of configuration, each marked, idempotent, and undone by
+`tts --uninstall-claude`:
+
+| File | What it adds |
+|---|---|
+| `~/.claude/settings.json` | a `SessionStart`/`Stop` hook running `tts-claude-hook` |
+| `~/.claude/CLAUDE.md` | one `@~/.claude/tts/speak-summary.md` import line |
+| `~/.tmux.conf` | a sourced block with the two key bindings |
+
+Restart any Claude sessions you already have open. The hook only applies to sessions started after
+it was registered.
+
+### Why there is a hook
+
+You cannot tell from the filesystem which Claude session a tmux pane is running, and getting it
+wrong means pressing the key in one pane and hearing the other pane's answer.
+
+Claude Code appends to its transcript and closes it, so there is no open file to match against a
+pane's process tree. Resuming or compacting a session writes a *new* transcript that copies the old
+history forward, so one project can hold several files with an identical first entry and no
+meaningful ordering. Two panes working in the same repo are indistinguishable from outside, which is
+exactly when "newest transcript wins" picks the wrong one.
+
+So Claude Code tells us instead. The hook runs inside each session, receives that session's
+transcript path on stdin, inherits `$TMUX_PANE` from the shell Claude was launched in, and writes the
+pair to `~/.claude/tts/panes/`. It costs about 20ms, prints nothing, and exits 0 whatever happens.
+
+Pane ids hold up as a key: tmux keeps `%N` attached to the pane through `swap-pane`, `break-pane`,
+`join-pane` and window renumbering, and never reissues a closed pane's id. A tmux server restart does
+reset the counter to `%0`, so entries are filed per server too.
+
+### The summary block
+
+`prefix + S` reads a block Claude writes at the end of a response, as an HTML comment so it stays
+invisible in the terminal:
+
+```
+<!--speak-summary-->
+One to three plain sentences recapping what you did, written to be heard.
+<!--/speak-summary-->
+```
+
+`tts --install-claude` ships that instruction as `~/.claude/tts/speak-summary.md` and adds one `@`
+import line to your `~/.claude/CLAUDE.md`, so the wording is versioned here and updates when you
+reinstall, rather than being a paragraph you maintain by hand.
+
+This deliberately isn't a Claude Code plugin. Plugins ship skills, agents, hooks and MCP servers; the
+[plugin reference](https://code.claude.com/docs/en/plugins-reference) is explicit that a plugin's own
+`CLAUDE.md` is not loaded as context, and a skill loads on demand rather than every turn — the wrong
+shape for "end every response with a block."
+
+If the response has no summary block (a `/btw` answer, say), `prefix + S` reads the response instead
+of resurfacing an older, unrelated summary. Reading a response verbatim strips its summary block, so
+you never hear the recap twice.
 
 ## Global hotkey
 

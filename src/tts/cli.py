@@ -1,9 +1,9 @@
-"""tts command: speak the clipboard aloud."""
+"""tts command: speak the clipboard, or the last Claude Code response, aloud."""
 
 import argparse
 import sys
 
-from tts import agent, client, daemon
+from tts import agent, claude_setup, client, daemon, transcript
 from tts.clipboard import ClipboardError, read_clipboard
 from tts.ipc import LOG_PATH, IPCError
 from tts.summarize import SummarizeError, summarize
@@ -53,6 +53,28 @@ def _parse_args(argv):
     )
     parser.add_argument(
         "--stop", action="store_true", help="stop speech that is currently playing"
+    )
+    parser.add_argument(
+        "--claude",
+        action="store_true",
+        help="speak the last Claude Code response in this tmux pane",
+    )
+    parser.add_argument(
+        "--claude-summary",
+        action="store_true",
+        help="speak that response's spoken-summary block, or the response itself",
+    )
+    parser.add_argument(
+        "--pane",
+        help="tmux pane id to read Claude from (the bindings pass #{pane_id})",
+    )
+    parser.add_argument(
+        "--install-claude",
+        action="store_true",
+        help="wire up the Claude Code pane hook, summary instruction, and tmux keys",
+    )
+    parser.add_argument(
+        "--uninstall-claude", action="store_true", help="undo --install-claude"
     )
     parser.add_argument(
         "--no-daemon",
@@ -127,6 +149,58 @@ def _status() -> int:
     return 0
 
 
+def _install_claude() -> int:
+    try:
+        hooked = claude_setup.install_hook()
+        doc = claude_setup.install_summary_doc()
+        imported = claude_setup.install_import()
+        snippet = claude_setup.install_tmux()
+    except (RuntimeError, OSError) as exc:
+        print(f"tts: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"pane hook:   {'registered' if hooked else 'already registered'} in "
+          f"{claude_setup.SETTINGS_PATH}")
+    print(f"summary doc: {doc}")
+    print(f"claude.md:   {'imported' if imported else 'already imported'} into "
+          f"{claude_setup.CLAUDE_MD_PATH}")
+    print(f"tmux keys:   {snippet} (sourced from {claude_setup.TMUX_CONF})")
+    print(
+        "\nReload tmux:  tmux source-file ~/.tmux.conf\n"
+        "Restart any Claude sessions already running -- the hook only applies to\n"
+        "sessions started after it was registered, and until then those panes fall\n"
+        "back to guessing which transcript is theirs.\n"
+        "\nThen: prefix + V speaks the last response, prefix + S its summary."
+    )
+    return 0
+
+
+def _uninstall_claude() -> int:
+    try:
+        hooked = claude_setup.uninstall_hook()
+        imported = claude_setup.uninstall_import()
+        tmuxed = claude_setup.uninstall_tmux()
+    except (RuntimeError, OSError) as exc:
+        print(f"tts: {exc}", file=sys.stderr)
+        return 1
+    print(f"pane hook:   {'removed' if hooked else 'not present'}")
+    print(f"claude.md:   {'import removed' if imported else 'no import present'}")
+    print(f"tmux keys:   {'block removed' if tmuxed else 'no block present'}")
+    return 0
+
+
+def _speak_claude(args) -> int:
+    text = transcript.speech_text(
+        summarized=args.claude_summary, pane_id=args.pane
+    )
+    try:
+        _speak(text, args.voice, args.speed, args.no_daemon)
+    except (SynthError, IPCError) as exc:
+        print(f"tts: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _stop() -> int:
     try:
         client.request({"cmd": "stop"}, autostart=False, timeout=5.0)
@@ -146,10 +220,16 @@ def main(argv=None) -> int:
         agent.uninstall()
         print("removed the LaunchAgent")
         return 0
+    if args.install_claude:
+        return _install_claude()
+    if args.uninstall_claude:
+        return _uninstall_claude()
     if args.status:
         return _status()
     if args.stop:
         return _stop()
+    if args.claude or args.claude_summary:
+        return _speak_claude(args)
 
     try:
         raw = read_clipboard()

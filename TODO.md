@@ -56,6 +56,40 @@ Speech now comes from a resident daemon that streams chunk by chunk. Time to fir
 - `launchctl bootout` returns before teardown finishes, so install waits for the service to
   disappear and retries `bootstrap`, which otherwise fails with a bare I/O error.
 
+## Done: speak Claude Code responses
+`tts --claude` / `tts --claude-summary` read back the last response from the Claude session in the
+current tmux pane. Absorbed from the separate `claude-speak` prototype, which duplicated a whole
+worse copy of the engine here (its own cold-loading vocalizer, its own tmux-level Escape
+coordinator). Only the parts this repo did not already have came across: transcript reading
+(`src/tts/transcript.py`), the pane hook and registry (`src/tts/panes.py`), and the Claude Code
+wiring (`src/tts/claude_setup.py`).
+
+- [x] `tts --install-claude` registers the hook, installs the summary instruction, adds the `@`
+      import, and writes the tmux bindings. `--uninstall-claude` reverses all four.
+- [x] Per-pane transcript resolution via a `SessionStart`/`Stop` hook.
+- [x] Summary-block parsing in `src/tts/text.py`.
+
+### Decisions made
+- A hook, not a heuristic. Claude Code appends to the transcript and closes it, so `lsof` over a
+  pane's process tree matches nothing — that branch never once fired in the prototype. And resume or
+  compaction writes a new transcript that copies the old history forward, so several files in a
+  project share an identical first entry and timestamps cannot break the tie. Two panes in one repo
+  are indistinguishable from outside, and "newest wins" then picks the wrong one. The hook runs
+  inside the session and simply reports its own transcript path.
+- Entries are keyed by tmux server *and* pane. Pane ids survive swap-pane, break-pane, join-pane and
+  window renumbering, and a closed pane's id is never reissued — verified — but a server restart
+  starts counting at `%0` again.
+- The bindings pass `#{pane_id}` explicitly. `run-shell` leaks the *caller's* `$TMUX_PANE`, which can
+  name a pane on a different tmux socket entirely.
+- `tts-claude-hook` is its own console script rather than a `tts` subcommand, because the hook runs
+  on every response and `tts.cli` imports the synthesizer. It imports stdlib only and takes ~20ms.
+- The summary instruction ships as a file plus a one-line `@` import in `~/.claude/CLAUDE.md`, not as
+  a Claude Code plugin. Plugins cannot contribute CLAUDE.md context, and a skill loads on demand
+  rather than every turn.
+- No tmux Escape binding. The daemon's Quartz tap is system-wide and already covers tmux, which
+  removes the prototype's most fragile piece: a foreground `run-shell` that could leave bare Escape
+  bound at the root table.
+
 ## Ideas
 - Rewind / skip-back-a-sentence while playing, now that chunks are addressable.
 - Pause and resume, rather than only stop.

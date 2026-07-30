@@ -1,0 +1,269 @@
+"""Read Claude Code session transcripts and pick out the text to speak.
+
+Claude Code writes one JSONL file per session under `~/.claude/projects/`. The
+hard part is choosing the right one when several sessions run in several tmux
+panes; `panes.py` explains why that cannot be guessed and how the hook solves
+it. The heuristics below are the fallback for sessions that started before the
+hook was installed.
+"""
+
+import glob
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from tts import panes
+from tts.text import strip_markdown, strip_trailing_summary, trailing_summary
+
+PROJECTS_GLOB = os.environ.get(
+    "TTS_CLAUDE_PROJECTS_GLOB",
+    str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
+)
+
+NO_TRANSCRIPT = "No Claude transcript found."
+NO_MESSAGE = "No recent Claude message to read."
+NOTHING_TO_READ = "The last message had nothing to read aloud."
+EMPTY_SUMMARY = "The summary was empty."
+
+
+def _candidate_paths():
+    return glob.glob(PROJECTS_GLOB, recursive=True)
+
+
+def transcript_cwd(path):
+    """The cwd recorded in a transcript. Claude stamps it on every entry."""
+    for entry in _iter_entries(path):
+        cwd = entry.get("cwd")
+        if cwd:
+            return cwd
+    return None
+
+
+def _candidates():
+    out = []
+    for path in _candidate_paths():
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        out.append({"path": path, "cwd": transcript_cwd(path), "mtime": mtime})
+    return out
+
+
+def select_transcript(candidates, cwd=None, open_paths=(), registered=None):
+    """Pure selection. Priority:
+
+    1. What Claude Code's hook recorded for this pane. Authoritative: it came
+       from inside the session, so it is right even when two panes share a cwd
+       or a resume has moved the session to a new file.
+    2. A transcript the pane's process has open.
+    3. Newest transcript whose recorded cwd matches the pane's cwd.
+    4. Newest transcript overall.
+
+    Everything below (1) is a guess, kept only for sessions that predate the
+    hook.
+    """
+    if registered:
+        return registered
+    if not candidates:
+        return None
+    open_set = set(open_paths or ())
+    opened = [c for c in candidates if c["path"] in open_set]
+    if opened:
+        return max(opened, key=lambda c: c["mtime"])["path"]
+    if cwd:
+        same = [c for c in candidates if c.get("cwd") == cwd]
+        if same:
+            return max(same, key=lambda c: c["mtime"])["path"]
+    return max(candidates, key=lambda c: c["mtime"])["path"]
+
+
+def _run(cmd):
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        return result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _tmux_server():
+    """Which tmux server we are talking to, so a pane id from a previous server
+    (ids restart at %0 when the server restarts) is not mistaken for this one.
+    """
+    return panes.tmux_server() or panes.server_key(
+        _run(["tmux", "display-message", "-p", "-F", "#{socket_path},#{pid}"])
+    )
+
+
+def _pane_info(pane_id):
+    """(pane_pid, pane_current_path) for a tmux pane, or None."""
+    out = _run(
+        ["tmux", "display-message", "-p", "-t", pane_id, "-F",
+         "#{pane_pid}\t#{pane_current_path}"]
+    ).strip()
+    if not out or "\t" not in out:
+        return None
+    pid, cwd = out.split("\t", 1)
+    try:
+        return int(pid), cwd or None
+    except ValueError:
+        return None
+
+
+def _descendant_pids(root_pid):
+    """root_pid and all its descendants, from a single ps snapshot."""
+    children = {}
+    for line in _run(["ps", "-Ao", "pid=,ppid="]).splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    seen, stack = set(), [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        stack.extend(children.get(pid, []))
+    return seen
+
+
+def _open_transcripts(pids):
+    """Transcripts any of these pids have open. In practice Claude Code keeps
+    none open, so this never fires; it is kept in case that ever changes.
+    """
+    if not pids:
+        return []
+    out = _run(["lsof", "-p", ",".join(str(p) for p in pids), "-Fn"])
+    return [
+        line[1:]
+        for line in out.splitlines()
+        if line.startswith("n") and line.endswith(".jsonl") and "/projects/" in line
+    ]
+
+
+def transcript_for_pane(pane_id):
+    """Resolve the transcript belonging to a specific tmux pane."""
+    known = panes.registered(pane_id, _tmux_server())
+    if known:
+        return known  # skip the ps/lsof sweep entirely when we already know
+    candidates = _candidates()
+    if not candidates:
+        return None
+    cwd, open_paths = None, ()
+    info = _pane_info(pane_id) if pane_id else None
+    if info:
+        pane_pid, cwd = info
+        open_paths = _open_transcripts(_descendant_pids(pane_pid))
+    return select_transcript(candidates, cwd=cwd, open_paths=open_paths)
+
+
+def newest_transcript():
+    paths = _candidate_paths()
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def resolve_transcript(pane_id=None):
+    return transcript_for_pane(pane_id) if pane_id else newest_transcript()
+
+
+def _iter_entries(path):
+    try:
+        handle = open(path, encoding="utf-8")
+    except OSError:
+        return
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
+def _assistant_text(entry):
+    if entry.get("type") != "assistant":
+        return None
+    content = entry.get("message", {}).get("content")
+    if not isinstance(content, list):
+        return None
+    texts = [
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
+    joined = "\n".join(t for t in texts if t.strip())
+    return joined if joined.strip() else None
+
+
+def _is_turn_boundary(entry):
+    """True at the start of a human turn: a real prompt, or a /btw question.
+
+    One response can span several assistant entries (text, a tool call, more
+    text). Those are one turn, and the tool-result user entries between them are
+    not boundaries. Only a genuine prompt ends the turn going backwards.
+    """
+    kind = entry.get("type")
+    if kind == "queue-operation":
+        return bool(entry.get("content"))
+    if kind == "user":
+        if entry.get("isMeta"):
+            return False
+        content = entry.get("message", {}).get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            return any(
+                not (isinstance(b, dict) and b.get("type") == "tool_result")
+                for b in content
+            )
+    return False
+
+
+def last_response_text(path):
+    """Every piece of the most recent assistant response, in order.
+
+    Walks backwards collecting assistant text until a turn boundary. Without
+    this, only the final entry is read and a long or tool-using answer loses its
+    beginning.
+    """
+    collected = []
+    for entry in reversed(list(_iter_entries(path))):
+        if _is_turn_boundary(entry):
+            if collected:
+                break
+            continue  # a boundary with nothing collected yet: keep looking back
+        text = _assistant_text(entry)
+        if text:
+            collected.append(text)
+    collected.reverse()
+    return "\n\n".join(collected) if collected else None
+
+
+def speech_text(summarized=False, path=None, pane_id=None):
+    """The text to speak for a pane, with spoken fallbacks for every failure.
+
+    Both modes work off the latest assistant message, so this follows whatever
+    just happened in the pane -- a normal turn, or a `/btw` side thread, which
+    Claude Code records inline in the same transcript. Summary mode speaks that
+    message's trailing spoken-summary block if it has one; otherwise it reads
+    the message, rather than resurfacing an unrelated older summary.
+    """
+    path = path or resolve_transcript(pane_id)
+    if not path:
+        return NO_TRANSCRIPT
+    raw = last_response_text(path)
+    if not raw:
+        return NO_MESSAGE
+    if summarized:
+        summary = trailing_summary(raw)
+        if summary:
+            return strip_markdown(summary) or EMPTY_SUMMARY
+    return strip_markdown(strip_trailing_summary(raw)) or NOTHING_TO_READ

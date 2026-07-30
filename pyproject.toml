@@ -11,6 +11,9 @@ dependencies = [
 
 [project.scripts]
 tts = "tts.cli:main"
+# Separate entry point on purpose: the Claude Code hook runs on every response,
+# and the main CLI imports the synthesizer. This one imports only stdlib.
+tts-claude-hook = "tts.panes:hook_entry"
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,178 @@
+"""Which Claude Code session transcript belongs to which tmux pane.
+
+Guessing this from the filesystem does not work:
+
+- Claude Code does not hold the transcript open. It appends and closes, so
+  `lsof` on the pane's process tree finds nothing to match against.
+- Resuming or compacting a session writes a NEW transcript file that copies the
+  old history forward, so several files in one project share an identical first
+  entry. Neither creation order nor entry timestamps identify the live session.
+
+Two panes running Claude in the same repo are therefore indistinguishable from
+outside, which is exactly when "newest transcript wins" picks the wrong one.
+
+The only authoritative source is Claude Code itself. A hook runs inside the
+session's own process: it receives that session's `transcript_path` on stdin
+and inherits `TMUX_PANE` from the shell Claude was launched in. This module is
+both halves of that: `hook_main` writes the mapping, `registered` reads it.
+
+Pane ids are a sound key. tmux keeps `%N` attached to the pane through
+swap-pane, break-pane, join-pane and any window reordering (only `pane_index`
+is positional), and it never reissues the id of a closed pane. The one place
+they repeat is across a tmux server restart, which starts counting at `%0`
+again, so entries are filed per server as well as per pane.
+
+Nothing here may import the synthesizer: this module backs the `tts-claude-hook`
+entry point, which runs on every Claude response and has to stay fast.
+"""
+
+import glob
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from tts.ipc import RUNTIME_DIR
+
+PANES_DIR = RUNTIME_DIR / "panes"
+
+# Drop entries for panes that have not reported in this long. Housekeeping only;
+# a live pane rewrites its entry on every response.
+MAX_AGE = 14 * 24 * 3600
+
+
+def _key(text: str) -> str:
+    """Filename-safe form of a tmux id ('%6' -> '6')."""
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in text)
+    while "--" in safe:
+        safe = safe.replace("--", "-")
+    return safe.strip("-") or "unknown"
+
+
+def server_key(tmux_value: str | None) -> str | None:
+    """Identify a tmux server from `$TMUX` ('socket,pid,session'), or from the
+    'socket,pid' that `display-message -F '#{socket_path},#{pid}'` prints.
+    """
+    if not tmux_value:
+        return None
+    parts = tmux_value.strip().split(",")
+    if len(parts) < 2 or not parts[1]:
+        return None
+    return _key(f"{os.path.basename(parts[0])}-{parts[1]}")
+
+
+def tmux_server(env=None) -> str | None:
+    env = os.environ if env is None else env
+    return server_key(env.get("TMUX"))
+
+
+def entry_path(pane_id: str, server: str | None = None):
+    return PANES_DIR / f"{server or 'unknown'}-{_key(pane_id)}.json"
+
+
+def record(pane_id, transcript, session_id=None, cwd=None, pid=None, server=None):
+    """Write the pane's current transcript, replacing any previous entry."""
+    PANES_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "pane_id": pane_id,
+        "server": server,
+        "transcript": str(transcript),
+        "session_id": session_id,
+        "cwd": cwd,
+        "pid": pid,
+        "updated": time.time(),
+    }
+    path = entry_path(pane_id, server)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+    prune()
+    return path
+
+
+def _read(path):
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def registered(pane_id, server=None) -> str | None:
+    """The transcript Claude Code last reported for this pane, if it still exists.
+
+    With no server to match on (the CLI run outside tmux), fall back to the most
+    recent entry for that pane id on any server.
+    """
+    if not pane_id:
+        return None
+    if server:
+        paths = [entry_path(pane_id, server)]
+    else:
+        matches = glob.glob(str(PANES_DIR / f"*-{_key(pane_id)}.json"))
+        paths = [Path(p) for p in sorted(matches, key=os.path.getmtime, reverse=True)]
+    for path in paths:
+        entry = _read(path)
+        transcript = entry.get("transcript") if entry else None
+        if transcript and os.path.isfile(transcript):
+            return transcript
+    return None
+
+
+def prune(max_age: float = MAX_AGE) -> None:
+    cutoff = time.time() - max_age
+    try:
+        entries = list(PANES_DIR.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def hook_main(stream=None, env=None) -> int:
+    """Claude Code hook entry point: read the event payload, record the mapping.
+
+    Deliberately swallows everything. This runs in the middle of someone's
+    session on every response; a traceback here would be noise at best and a
+    blocked turn at worst.
+    """
+    try:
+        payload = json.load(stream if stream is not None else sys.stdin)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    env = os.environ if env is None else env
+    pane_id = env.get("TMUX_PANE")
+    transcript = payload.get("transcript_path")
+    if not pane_id or not transcript:
+        return 0  # not running under tmux, or an event without a transcript
+    try:
+        pid = int(env.get("CLAUDE_PID", ""))
+    except ValueError:
+        pid = None
+    try:
+        record(
+            pane_id,
+            transcript,
+            payload.get("session_id"),
+            payload.get("cwd"),
+            pid,
+            tmux_server(env),
+        )
+    except OSError:
+        pass
+    return 0
+
+
+def hook_entry() -> int:
+    """Console-script wrapper. Always exits 0, never prints."""
+    try:
+        return hook_main()
+    except BaseException:  # noqa: BLE001 - a hook must never disturb the session
+        return 0

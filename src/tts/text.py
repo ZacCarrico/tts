@@ -4,6 +4,65 @@ import re
 
 _OPEN = r"\b(?:https?|ftp|file)://\S+"
 
+# A spoken-summary block is the final content of a Claude Code response. We
+# locate it by its opening marker rather than its close, because the model
+# sometimes botches the closing tag (`</parameter>`, `</speak-summary-->`, or
+# nothing at all) and a botched close must not leak into speech. The marker has
+# to be block-level, on its own line, so that prose *mentioning* the markers --
+# this repo talks about them a lot -- is ignored.
+_SUMMARY_OPEN_RE = re.compile(r"<!--\s*speak-summary\s*-->", re.IGNORECASE)
+
+_SUMMARY_CLOSE_RES = [
+    re.compile(pattern + r"\s*\Z", re.IGNORECASE)
+    for pattern in (
+        r"<!--\s*/?\s*speak-summary\s*/?-->",  # proper, or slashes misplaced
+        r"</\s*speak-summary\s*-->",
+        r"</parameter>",  # stray tool close tag
+        r"-->",  # a lone dangling close
+    )
+]
+
+
+def _last_block_open(text: str):
+    """The last block-level summary opener, or None. Inline mentions are skipped."""
+    found = None
+    for match in _SUMMARY_OPEN_RE.finditer(text):
+        before = text[: match.start()]
+        if before and not before.rstrip(" \t").endswith("\n"):
+            continue
+        found = match
+    return found
+
+
+def trailing_summary(text: str) -> str | None:
+    """The content of a message-ending spoken-summary block, or None.
+
+    Everything from the opening marker to the end of the message is the summary,
+    minus a trailing close if one is recognizable.
+    """
+    stripped = text.rstrip()
+    match = _last_block_open(stripped)
+    if not match:
+        return None
+    tail = stripped[match.end() :].strip()
+    for close in _SUMMARY_CLOSE_RES:
+        found = close.search(tail)
+        if found:
+            tail = tail[: found.start()].rstrip()
+            break
+    return tail or None
+
+
+def strip_trailing_summary(text: str) -> str:
+    """Drop a message-ending summary block, however it is closed.
+
+    Used when reading a response verbatim, so the summary is not also read out
+    as part of the body.
+    """
+    stripped = text.rstrip()
+    match = _last_block_open(stripped)
+    return text if not match else stripped[: match.start()].rstrip()
+
 
 def _basename(match: re.Match) -> str:
     return match.group(0).rstrip("/").rsplit("/", 1)[-1]
