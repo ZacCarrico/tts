@@ -2,8 +2,10 @@
 
 import json
 
+from tts import panes, transcript
 from tts.transcript import (
     NO_MESSAGE,
+    NO_SUMMARY,
     last_response_text,
     select_transcript,
     speech_text,
@@ -106,12 +108,64 @@ def test_verbatim_mode_drops_the_summary_block(tmp_path):
     assert speech_text(summarized=False, path=path) == "The actual answer."
 
 
-def test_summary_mode_falls_back_to_the_message(tmp_path):
-    # A /btw answer has no summary block; reading an older one would be wrong.
+def test_summary_mode_says_so_before_falling_back_to_the_message(tmp_path):
+    # A /btw answer has no summary block. Reading an older one would describe
+    # older work, so the message is read -- but announced, because prose
+    # delivered as if it were the summary is indistinguishable from a summary,
+    # and that is what hid a message picked out of the wrong session.
     path = _write(tmp_path / "t.jsonl", [_user("go"), _assistant("Just an answer.")])
-    assert speech_text(summarized=True, path=path) == "Just an answer."
+    assert speech_text(summarized=True, path=path) == f"{NO_SUMMARY} Just an answer."
 
 
 def test_empty_transcript_says_so(tmp_path):
     path = _write(tmp_path / "t.jsonl", [_user("go")])
     assert speech_text(path=path) == NO_MESSAGE
+
+
+# --- end to end, after a /fork ------------------------------------------------
+
+PREAMBLE = "Fair challenge. Let me check whether there was an actual decision."
+FINISHED = (
+    "It only exists in this conversation.\n\n"
+    "<!--speak-summary-->\nThe agenda is only in our conversation.\n<!--/speak-summary-->"
+)
+
+
+def test_prefix_s_after_a_fork_reads_the_forks_summary(tmp_path, monkeypatch):
+    """Pressing the summary key in a pane whose session has been forked.
+
+    Shaped after the real transcripts this went wrong on: the user interrupted a
+    turn and ran `/fork`, so the parent's last assistant entry is a preamble
+    with no summary, and the answer that does have one lands in the fork. The
+    fork is a background job with no TMUX_PANE, so only the parent ever
+    registered itself, and both faults compounded -- the wrong file was picked,
+    and its summary-less message was read out as though it were the summary.
+    """
+    project = tmp_path / "projects" / "-proj-a"
+    project.mkdir(parents=True)
+    monkeypatch.setattr(panes, "PANES_DIR", tmp_path / "panes")
+    monkeypatch.setattr(panes, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setenv("TMUX", "/private/tmp/tmux-501/default,12676,0")
+
+    history = [_user("where's the agenda?"), _assistant(PREAMBLE)]
+    parent = _write(project / "parent.jsonl", history)
+    # A fork copies the parent's history forward and answers on top of it.
+    _write(project / "fork.jsonl", history + [_assistant(FINISHED)])
+
+    panes.record("%29", parent, session_id="parent", server=panes.tmux_server())
+    job = tmp_path / "jobs" / "fork"
+    job.mkdir(parents=True)
+    (job / "state.json").write_text(
+        json.dumps(
+            {
+                "sessionId": "fork",
+                "forkParentSessionId": "parent",
+                "backend": "daemon",
+                "createdAt": "2099-01-01T00:00:00.000Z",
+            }
+        )
+    )
+
+    assert transcript.transcript_for_pane("%29") == str(project / "fork.jsonl")
+    spoken = speech_text(summarized=True, pane_id="%29")
+    assert spoken == "The agenda is only in our conversation."

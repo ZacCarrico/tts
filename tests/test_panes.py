@@ -6,6 +6,8 @@ files, cwd, mtime) all fail when two panes run Claude in the same project.
 
 import io
 import json
+import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -18,6 +20,7 @@ OTHER_SERVER = "/private/tmp/tmux-501/default,99999,0"
 @pytest.fixture
 def paned(tmp_path, monkeypatch):
     monkeypatch.setattr(panes, "PANES_DIR", tmp_path / "panes")
+    monkeypatch.setattr(panes, "JOBS_DIR", tmp_path / "jobs")
     return tmp_path
 
 
@@ -108,6 +111,105 @@ def test_hook_survives_garbage_input(paned):
     for payload in ("not json", "[]", "{}", ""):
         assert panes.hook_main(io.StringIO(payload), env={"TMUX_PANE": "%6"}) == 0
     assert panes.registered("%6") is None
+
+
+# --- forks, which run as background jobs and cannot record themselves --------
+
+
+def _iso(offset):
+    """An ISO-8601 stamp `offset` seconds from now, as Claude Code writes them."""
+    stamp = datetime.fromtimestamp(time.time() + offset, timezone.utc)
+    return stamp.isoformat().replace("+00:00", "Z")
+
+
+def _job(paned, session, parent, created):
+    """A background job's state file, with the fields Claude Code puts in it."""
+    directory = paned / "jobs" / session[:8]
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "state.json").write_text(
+        json.dumps(
+            {
+                "sessionId": session,
+                "resumeSessionId": session,
+                "forkSessionId": session,
+                "forkParentSessionId": parent,
+                "backend": "daemon",
+                "cwd": "/proj/a",
+                "createdAt": created,
+            }
+        )
+    )
+
+
+def test_a_fork_takes_over_the_pane_it_was_started_from(paned):
+    # The bug: `/fork` runs the child as a background job, whose process has no
+    # TMUX_PANE, so its hook events name no pane and the entry keeps pointing at
+    # the session the user forked away from -- and prefix+S read that session's
+    # last message, which was the half-finished one the fork interrupted.
+    parent = _transcript(paned, "parent.jsonl")
+    fork = _transcript(paned, "fork.jsonl")
+    _fire("%29", parent, session_id="parent", cwd="/proj/a")
+    _job(paned, "fork", "parent", _iso(60))
+    assert panes.registered("%29", panes.server_key(SERVER)) == fork
+
+
+def test_a_fork_of_a_fork_is_followed_all_the_way(paned):
+    parent = _transcript(paned, "parent.jsonl")
+    _transcript(paned, "middle.jsonl")
+    last = _transcript(paned, "last.jsonl")
+    _fire("%29", parent, session_id="parent")
+    _job(paned, "middle", "parent", _iso(60))
+    _job(paned, "last", "middle", _iso(120))
+    assert panes.registered("%29", panes.server_key(SERVER)) == last
+
+
+def test_a_fork_older_than_the_panes_last_report_is_ignored(paned):
+    # Answering in the forked-from session again reclaims the pane: its hook
+    # event is newer than the fork, so the fork stops being the pane's session
+    # however long it goes on running in the background.
+    parent = _transcript(paned, "parent.jsonl")
+    _transcript(paned, "fork.jsonl")
+    _job(paned, "fork", "parent", _iso(-60))
+    _fire("%29", parent, session_id="parent")
+    assert panes.registered("%29", panes.server_key(SERVER)) == parent
+
+
+def test_a_fork_whose_transcript_is_gone_leaves_the_entry_alone(paned):
+    parent = _transcript(paned, "parent.jsonl")
+    _fire("%29", parent, session_id="parent")
+    _job(paned, "fork", "parent", _iso(60))
+    assert panes.registered("%29", panes.server_key(SERVER)) == parent
+
+
+def test_a_job_that_is_not_a_fork_leaves_the_entry_alone(paned):
+    parent = _transcript(paned, "parent.jsonl")
+    _transcript(paned, "unrelated.jsonl")
+    _fire("%29", parent, session_id="parent")
+    _job(paned, "unrelated", None, _iso(60))
+    assert panes.registered("%29", panes.server_key(SERVER)) == parent
+
+
+def test_circular_parentage_does_not_hang(paned):
+    parent = _transcript(paned, "parent.jsonl")
+    fork = _transcript(paned, "fork.jsonl")
+    _fire("%29", parent, session_id="parent")
+    _job(paned, "fork", "parent", _iso(60))
+    _job(paned, "parent", "fork", _iso(90))
+    assert panes.registered("%29", panes.server_key(SERVER)) == fork
+
+
+def test_latest_fork_needs_a_session_to_start_from():
+    jobs = [{"session": "fork", "parent": "parent", "created": 10.0}]
+    assert panes.latest_fork(None, 0, jobs) is None
+    assert panes.latest_fork("parent", 0, []) is None
+
+
+def test_job_state_without_a_timestamp_falls_back_to_the_files_mtime(paned):
+    parent = _transcript(paned, "parent.jsonl")
+    fork = _transcript(paned, "fork.jsonl")
+    _fire("%29", parent, session_id="parent")
+    _job(paned, "fork", "parent", None)
+    assert panes.registered("%29", panes.server_key(SERVER)) == fork
 
 
 def test_server_key_parses_both_tmux_formats():

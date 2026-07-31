@@ -25,6 +25,7 @@ NO_TRANSCRIPT = "No Claude transcript found."
 NO_MESSAGE = "No recent Claude message to read."
 NOTHING_TO_READ = "The last message had nothing to read aloud."
 EMPTY_SUMMARY = "The summary was empty."
+NO_SUMMARY = "No spoken summary. Reading the message."
 
 
 def _candidate_paths():
@@ -252,9 +253,14 @@ def speech_text(summarized=False, path=None, pane_id=None):
 
     Both modes work off the latest assistant message, so this follows whatever
     just happened in the pane -- a normal turn, or a `/btw` side thread, which
-    Claude Code records inline in the same transcript. Summary mode speaks that
-    message's trailing spoken-summary block if it has one; otherwise it reads
-    the message, rather than resurfacing an unrelated older summary.
+    Claude Code records inline in the same transcript.
+
+    Summary mode speaks that message's trailing spoken-summary block if it has
+    one. If it has none it still reads the message, because an older summary
+    describes older work and speaking it as if it were the answer is worse than
+    hearing too much. But it says so first: an unannounced switch to the body
+    sounds exactly like a summary, which is how a message from the wrong session
+    got read out for a while without anyone noticing it was the wrong one.
     """
     path = path or resolve_transcript(pane_id)
     if not path:
@@ -266,4 +272,5 @@ def speech_text(summarized=False, path=None, pane_id=None):
         summary = trailing_summary(raw)
         if summary:
             return strip_markdown(summary) or EMPTY_SUMMARY
-    return strip_markdown(strip_trailing_summary(raw)) or NOTHING_TO_READ
+    body = strip_markdown(strip_trailing_summary(raw)) or NOTHING_TO_READ
+    return f"{NO_SUMMARY} {body}" if summarized else body

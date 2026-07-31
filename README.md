@@ -153,6 +153,18 @@ Pane ids hold up as a key: tmux keeps `%N` attached to the pane through `swap-pa
 `join-pane` and window renumbering, and never reissues a closed pane's id. A tmux server restart does
 reset the counter to `%0`, so entries are filed per server too.
 
+### Forked sessions
+
+The hook has one blind spot. `/fork` carries the conversation on in a Claude Code *background job*,
+which runs in a daemon-backed process with no `$TMUX_PANE`, so the forked session's own hook events
+cannot name a pane and go unrecorded — and the pane keeps pointing at the session that was forked
+away from, usually mid-turn.
+
+Claude Code does record the parentage, in `~/.claude/jobs/<id>/state.json`, so a pane's entry is
+followed forward through any fork that started after the pane last reported for itself. That one
+condition is what keeps it one-directional: answer in the forked-from session again and its next hook
+event takes the pane back for good, however long the fork keeps running in the background.
+
 ### The summary block
 
 `prefix + S` reads a block Claude writes at the end of a response, as an HTML comment so it stays
@@ -173,9 +185,11 @@ This deliberately isn't a Claude Code plugin. Plugins ship skills, agents, hooks
 `CLAUDE.md` is not loaded as context, and a skill loads on demand rather than every turn — the wrong
 shape for "end every response with a block."
 
-If the response has no summary block (a `/btw` answer, say), `prefix + S` reads the response instead
-of resurfacing an older, unrelated summary. Reading a response verbatim strips its summary block, so
-you never hear the recap twice.
+If the response has no summary block (a `/btw` answer, say), `prefix + S` says "no spoken summary"
+and then reads the response. An older summary describes older work, so resurfacing one would be
+worse; but reading the response unannounced sounds exactly like a summary, and that is what kept a
+response fetched from the wrong session from being recognised as the wrong one. Reading a response
+verbatim strips its summary block, so you never hear the recap twice.
 
 ## Global hotkey
 
