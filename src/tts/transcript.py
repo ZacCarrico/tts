@@ -8,13 +8,24 @@ hook was installed.
 """
 
 import glob
+import html
 import json
 import os
 import subprocess
 from pathlib import Path
 
 from tts import panes
-from tts.text import strip_markdown, strip_trailing_summary, trailing_summary
+from tts.text import (
+    embedded_summary,
+    strip_markdown,
+    strip_trailing_summary,
+    trailing_summary,
+)
+
+# A finished background agent is announced by Claude Code as a user-role entry
+# wrapping this tag. That entry is the newest thing that happened, and it is
+# where the agent's own spoken summary lives.
+TASK_NOTIFICATION_MARKER = "<task-notification>"
 
 PROJECTS_GLOB = os.environ.get(
     "TTS_CLAUDE_PROJECTS_GLOB",
@@ -204,6 +215,30 @@ def _assistant_text(entry):
     return joined if joined.strip() else None
 
 
+def _notification_summary(entry):
+    """The spoken summary a background agent embedded in its completion notice.
+
+    Two things hide it from the normal path. The notice arrives as a *user*
+    entry, so `_assistant_text` never returns it and `_is_turn_boundary` treats
+    it as a fresh human prompt -- which is what made `prefix + S` skip straight
+    past it and speak the previous, now-stale, response. And the agent's
+    `<!--speak-summary-->` markers arrive HTML-escaped, so nothing can see them
+    until they are unescaped.
+
+    `embedded_summary` rather than `trailing_summary` because the summary is not
+    last here: `</result>` and the run's token counts follow it.
+
+    Returns None for anything that is not a completion notice, and for notices
+    that carry no summary (a killed agent often has no result at all).
+    """
+    if entry.get("type") != "user":
+        return None
+    content = entry.get("message", {}).get("content")
+    if not isinstance(content, str) or TASK_NOTIFICATION_MARKER not in content:
+        return None
+    return embedded_summary(html.unescape(content))
+
+
 def _is_turn_boundary(entry):
     """True at the start of a human turn: a real prompt, or a /btw question.
 
@@ -228,15 +263,23 @@ def _is_turn_boundary(entry):
     return False
 
 
-def last_response_text(path):
-    """Every piece of the most recent assistant response, in order.
+def last_response(path):
+    """`(text, is_agent_summary)` for the newest thing worth speaking.
 
     Walks backwards collecting assistant text until a turn boundary. Without
     this, only the final entry is read and a long or tool-using answer loses its
     beginning.
+
+    A background agent's completion notice, if it is newer than any assistant
+    text, wins: at that instant it *is* the latest development, and speaking the
+    response above it would describe work that has since been superseded.
     """
     collected = []
     for entry in reversed(list(_iter_entries(path))):
+        if not collected:
+            summary = _notification_summary(entry)
+            if summary:
+                return summary, True
         if _is_turn_boundary(entry):
             if collected:
                 break
@@ -245,7 +288,12 @@ def last_response_text(path):
         if text:
             collected.append(text)
     collected.reverse()
-    return "\n\n".join(collected) if collected else None
+    return ("\n\n".join(collected) if collected else None), False
+
+
+def last_response_text(path):
+    """The most recent assistant response as plain text."""
+    return last_response(path)[0]
 
 
 def speech_text(summarized=False, path=None, pane_id=None):
@@ -265,9 +313,13 @@ def speech_text(summarized=False, path=None, pane_id=None):
     path = path or resolve_transcript(pane_id)
     if not path:
         return NO_TRANSCRIPT
-    raw = last_response_text(path)
+    raw, is_agent_summary = last_response(path)
     if not raw:
         return NO_MESSAGE
+    if is_agent_summary:
+        # Already a summary, and the rest of the notice is machine-readable XML,
+        # so there is no useful verbatim form to offer -- speak it in both modes.
+        return strip_markdown(raw) or EMPTY_SUMMARY
     if summarized:
         summary = trailing_summary(raw)
         if summary:

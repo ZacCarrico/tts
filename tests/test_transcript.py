@@ -80,6 +80,21 @@ def _tool_result():
     }
 
 
+def _task_notification(summary=None, task_id="abc123"):
+    """A background-agent completion notice as Claude Code actually records it:
+    a user entry, with the agent's summary markers HTML-escaped.
+    """
+    body = f"<task-notification>\n<task-id>{task_id}</task-id>\n<status>completed</status>"
+    if summary is not None:
+        body += (
+            "\n<result>Did the thing.\n\n"
+            "&lt;!--speak-summary--&gt;\n"
+            f"{summary}\n"
+            "&lt;!--/speak-summary--&gt;</result>"
+        )
+    return {"type": "user", "message": {"content": body + "\n</task-notification>"}}
+
+
 def test_response_split_by_a_tool_call_is_read_whole(tmp_path):
     path = _write(
         tmp_path / "t.jsonl",
@@ -115,6 +130,49 @@ def test_summary_mode_says_so_before_falling_back_to_the_message(tmp_path):
     # and that is what hid a message picked out of the wrong session.
     path = _write(tmp_path / "t.jsonl", [_user("go"), _assistant("Just an answer.")])
     assert speech_text(summarized=True, path=path) == f"{NO_SUMMARY} Just an answer."
+
+
+def test_agent_completion_summary_beats_the_response_above_it(tmp_path):
+    """The regression: prefix+S spoke the previous, stale response because the
+    completion notice is a user entry and its markers arrive escaped.
+    """
+    stale = "Answer.\n\n<!--speak-summary-->\nTicket is updated.\n<!--/speak-summary-->"
+    path = _write(
+        tmp_path / "t.jsonl",
+        [_user("go"), _assistant(stale), _task_notification("I was about to relaunch it.")],
+    )
+    assert speech_text(summarized=True, path=path) == "I was about to relaunch it."
+
+
+def test_agent_completion_summary_is_spoken_verbatim_too(tmp_path):
+    """The rest of the notice is XML, so there is no verbatim form to prefer."""
+    path = _write(
+        tmp_path / "t.jsonl",
+        [_user("go"), _assistant("Answer."), _task_notification("Ladder is running.")],
+    )
+    assert speech_text(summarized=False, path=path) == "Ladder is running."
+
+
+def test_a_newer_response_wins_over_an_earlier_completion_notice(tmp_path):
+    """Once Claude has reacted to the notice, its own summary is the latest word."""
+    reply = "Checked it.\n\n<!--speak-summary-->\nBoth rungs are pending.\n<!--/speak-summary-->"
+    path = _write(
+        tmp_path / "t.jsonl",
+        [_user("go"), _task_notification("Older agent summary."), _assistant(reply)],
+    )
+    assert speech_text(summarized=True, path=path) == "Both rungs are pending."
+
+
+def test_a_summaryless_notice_does_not_hijack_the_reading(tmp_path):
+    """A killed agent often reports no result at all; there is nothing to speak,
+    so fall through to the normal path rather than going silent.
+    """
+    body = "Answer.\n\n<!--speak-summary-->\nThe recap.\n<!--/speak-summary-->"
+    path = _write(
+        tmp_path / "t.jsonl",
+        [_user("go"), _assistant(body), _task_notification(None)],
+    )
+    assert speech_text(summarized=True, path=path) == "The recap."
 
 
 def test_empty_transcript_says_so(tmp_path):
