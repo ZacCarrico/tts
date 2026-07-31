@@ -6,12 +6,13 @@ files, cwd, mtime) all fail when two panes run Claude in the same project.
 
 import io
 import json
+import os
 import time
 from datetime import datetime, timezone
 
 import pytest
 
-from tts import panes
+from tts import panes, transcript
 
 SERVER = "/private/tmp/tmux-501/default,12676,0"
 OTHER_SERVER = "/private/tmp/tmux-501/default,99999,0"
@@ -210,6 +211,90 @@ def test_job_state_without_a_timestamp_falls_back_to_the_files_mtime(paned):
     _fire("%29", parent, session_id="parent")
     _job(paned, "fork", "parent", None)
     assert panes.registered("%29", panes.server_key(SERVER)) == fork
+
+
+# --- continuations, which no recorded parentage names -------------------------
+
+
+def _answer(uuid, summary):
+    """An assistant turn ending in a spoken-summary block."""
+    body = f"Here is the answer about {summary}."
+    text = f"{body}\n\n<!--speak-summary-->\n{summary}\n<!--/speak-summary-->"
+    return [
+        {"type": "user", "uuid": f"{uuid}-q", "message": {"content": f"ask {summary}"}},
+        {
+            "type": "assistant",
+            "uuid": uuid,
+            "message": {"content": [{"type": "text", "text": text}]},
+        },
+    ]
+
+
+def _conversation(tmp_path, name, entries, age=0):
+    """A transcript file, aged so mtime ordering is not left to the filesystem."""
+    path = tmp_path / name
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    stamp = time.time() - age
+    os.utime(path, (stamp, stamp))
+    return str(path)
+
+
+def _handover(paned, first, second):
+    """A pane whose conversation has moved to a second file, as the daemon does.
+
+    The second file copies the history forward, uuids included, and the job state
+    Claude Code writes for it records no parent -- which is what left the pane
+    pointing at the first file.
+    """
+    history = _answer("a1", "the first summary")
+    old = _conversation(paned, "old.jsonl", history, age=600)
+    new = _conversation(paned, "new.jsonl", history + _answer("a2", "the newest summary"))
+    _fire("%29", old, session_id=first, cwd="/proj/a")
+    _job(paned, second, None, _iso(60))
+    return old, new
+
+
+def test_a_conversation_continued_in_a_new_file_takes_over_the_pane(paned):
+    _, new = _handover(paned, "old-session", "new-session")
+    assert panes.registered("%29", panes.server_key(SERVER)) == new
+
+
+def test_the_newest_summary_is_spoken_after_a_handover(paned, monkeypatch):
+    # The bug: two files hold one conversation, each ending in its own
+    # spoken-summary block, and prefix+S read the older file's -- a summary of
+    # work several turns old, presented as if it described what just happened.
+    monkeypatch.setenv("TMUX", SERVER)
+    _handover(paned, "old-session", "new-session")
+    spoken = transcript.speech_text(summarized=True, pane_id="%29")
+    assert spoken == "the newest summary"
+
+
+def test_an_unrelated_session_in_the_same_project_is_not_followed(paned):
+    # Two panes working in one project: the sibling is a different conversation,
+    # so it opens on a different uuid however much newer it is.
+    old = _conversation(paned, "old.jsonl", _answer("a1", "mine"), age=600)
+    _conversation(paned, "other.jsonl", _answer("b1", "someone else's"))
+    _fire("%29", old, session_id="mine")
+    assert panes.registered("%29", panes.server_key(SERVER)) == old
+
+
+def test_answering_in_the_older_session_again_reclaims_the_pane(paned):
+    # One-directional, like the fork chain: going back to the original session
+    # makes its file the newer one, so the abandoned continuation is dropped.
+    history = _answer("a1", "the first summary")
+    new = _conversation(paned, "new.jsonl", history + _answer("a2", "abandoned"), age=600)
+    old = _conversation(paned, "old.jsonl", history)
+    _fire("%29", old, session_id="old-session")
+    assert new != old
+    assert panes.registered("%29", panes.server_key(SERVER)) == old
+
+
+def test_a_transcript_with_no_entry_uuids_is_left_alone(paned):
+    # Nothing to match a continuation on, so the recorded entry stands.
+    old = _conversation(paned, "old.jsonl", [{"type": "summary"}], age=600)
+    _conversation(paned, "new.jsonl", _answer("a1", "unrelated"))
+    _fire("%29", old, session_id="old-session")
+    assert panes.registered("%29", panes.server_key(SERVER)) == old
 
 
 def test_server_key_parses_both_tmux_formats():

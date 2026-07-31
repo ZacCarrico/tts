@@ -197,6 +197,72 @@ def _forked_away(entry, transcript, jobs_dir=None) -> str | None:
     return str(path) if path.is_file() else None
 
 
+# --- continuations, which the recorded parentage does not always name ---------
+
+
+def _lineage_uuid(transcript) -> str | None:
+    """The uuid of a transcript's first entry, which names the conversation.
+
+    Continuing a session -- resuming it, or handing it to the background daemon
+    -- copies the whole history into a new file, entry uuids included, so every
+    file of one conversation opens on the same uuid. Leading entries that carry
+    no uuid are session metadata, not history, so they are skipped.
+    """
+    try:
+        handle = open(transcript, encoding="utf-8")
+    except OSError:
+        return None
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            uuid = entry.get("uuid")
+            if uuid:
+                return uuid
+    return None
+
+
+def _continued_in(transcript) -> str | None:
+    """A newer transcript carrying on the conversation in `transcript`, or None.
+
+    `_forked_away` cannot see every handover. A pane's conversation moved into
+    the background daemon is recorded as a job with no `forkParentSessionId` at
+    all, so there is no parentage to follow, and the new session has no
+    TMUX_PANE and never registers itself -- leaving the pane pointing at a file
+    nothing will ever append to again. `prefix + S` then read that file's last
+    message, a summary of work several turns old.
+
+    The files themselves are the evidence the job state lacks: the continuation
+    opens on the same uuid. Matching on that also keeps this one-directional the
+    way the fork chain is, because answering in the older session again makes it
+    the newer file and it stops being continued anywhere.
+    """
+    anchor = _lineage_uuid(transcript)
+    if not anchor:
+        return None
+    try:
+        since = os.path.getmtime(transcript)
+    except OSError:
+        return None
+    best = None
+    # `transcript` itself is excluded by the mtime test: `since` is its own.
+    for candidate in glob.glob(str(Path(transcript).parent / "*.jsonl")):
+        try:
+            mtime = os.path.getmtime(candidate)
+        except OSError:
+            continue
+        if mtime <= since or (best and mtime <= best[0]):
+            continue
+        if _lineage_uuid(candidate) == anchor:
+            best = (mtime, candidate)
+    return best[1] if best else None
+
+
 def registered(pane_id, server=None) -> str | None:
     """The transcript Claude Code last reported for this pane, if it still exists.
 
@@ -214,7 +280,10 @@ def registered(pane_id, server=None) -> str | None:
         entry = _read(path)
         transcript = entry.get("transcript") if entry else None
         if transcript and os.path.isfile(transcript):
-            return _forked_away(entry, transcript) or transcript
+            # Recorded parentage first, then follow the file itself forward, so a
+            # fork that has since been continued lands on its newest file.
+            live = _forked_away(entry, transcript) or transcript
+            return _continued_in(live) or live
     return None
 
 
