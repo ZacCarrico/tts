@@ -4,6 +4,36 @@ A running record of what changed and, more usefully, what turned out to be true.
 roadmap and the design decisions; this file holds the findings — measurements, surprises, and the
 things that were only discovered by running the real thing.
 
+## 2026-07-31 — `prefix + S` read the wrong session after a `/fork`
+
+Pressing the summary key spoke a stale, unrelated line: "Fair challenge — I inferred that from one
+line in the transcript." Two independent faults lined up to produce it, and neither one alone would
+have been audible.
+
+The pane's registry entry was 1h45m old and pointed at the session the user had forked away from. The
+hook that keeps that entry current needs `$TMUX_PANE`, and `/fork` continues the conversation in a
+Claude Code background job — a daemon-backed process that has no `$TMUX_PANE` at all, so the forked
+session's Stop events reached the hook and were dropped for want of a pane to file them under. The
+forked-from session's last assistant entry was a preamble from the turn the fork interrupted, which
+is what got read.
+
+Worth remembering: the entry's own `updated` field is the tell. It was two hours behind the file it
+named, which was itself two hours behind the session the user was actually looking at. A registry
+entry that Claude Code wrote is authoritative about *what it says*, not about *when*, and the code
+was reading it as both.
+
+Claude Code does record fork parentage — `forkParentSessionId` and `createdAt` in
+`~/.claude/jobs/<id>/state.json` — so the entry is now followed forward through forks started after
+the pane last reported. Deriving the fork's transcript as a sibling of the parent's (same cwd, so
+same project directory) rather than reading a path out of the job state keeps the dependency down to
+the parentage itself.
+
+The second fault is why nobody noticed for a while: the message it landed on had no spoken-summary
+block, and summary mode quietly read the message body instead. Body prose delivered in the summary's
+place is indistinguishable from a summary, so a wrong-session answer sounded like a right-session
+one. It now says "no spoken summary" first. Reading the body is still the right fallback — an older
+summary describes older work — but it has to be audible that it is a fallback.
+
 ## 2026-07-29 — Scoped the Accessibility grant
 
 Approving Escape-to-stop turned out to grant much more than intended. The Accessibility entry read

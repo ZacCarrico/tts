@@ -53,6 +53,36 @@ def trailing_summary(text: str) -> str | None:
     return tail or None
 
 
+_EMBEDDED_CLOSE_RE = re.compile(
+    r"<!--\s*/?\s*speak-summary\s*/?-->"
+    r"|</\s*speak-summary\s*-->"
+    # A botched or missing close must not swallow the wrapper's own XML. These
+    # bound the summary even when its close tag never arrives.
+    r"|</result>"
+    r"|</task-notification>",
+    re.IGNORECASE,
+)
+
+
+def embedded_summary(text: str) -> str | None:
+    """The content of a spoken-summary block that is *not* at the end of `text`.
+
+    `trailing_summary` only accepts a close anchored to the end of the message,
+    which is correct for an assistant response. A background agent's summary
+    instead arrives wrapped in the XML of its completion notice, so its close
+    sits mid-string and everything after it -- `</result>`, the token and
+    tool-use counts -- would otherwise be read aloud as if it were prose.
+    """
+    match = _last_block_open(text)
+    if not match:
+        return None
+    tail = text[match.end() :]
+    close = _EMBEDDED_CLOSE_RE.search(tail)
+    if close:
+        tail = tail[: close.start()]
+    return tail.strip() or None
+
+
 def strip_trailing_summary(text: str) -> str:
     """Drop a message-ending summary block, however it is closed.
 
