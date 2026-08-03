@@ -216,16 +216,22 @@ def test_job_state_without_a_timestamp_falls_back_to_the_files_mtime(paned):
 # --- continuations, which no recorded parentage names -------------------------
 
 
-def _answer(uuid, summary):
-    """An assistant turn ending in a spoken-summary block."""
+def _answer(uuid, summary, at=None):
+    """An assistant turn ending in a spoken-summary block.
+
+    `at` stamps the entries the way Claude Code does, which is how two files of
+    one conversation are ordered when their mtimes disagree with reality.
+    """
     body = f"Here is the answer about {summary}."
     text = f"{body}\n\n<!--speak-summary-->\n{summary}\n<!--/speak-summary-->"
+    stamp = {"timestamp": at} if at else {}
     return [
-        {"type": "user", "uuid": f"{uuid}-q", "message": {"content": f"ask {summary}"}},
+        {"type": "user", "uuid": f"{uuid}-q", "message": {"content": f"ask {summary}"}, **stamp},
         {
             "type": "assistant",
             "uuid": uuid,
             "message": {"content": [{"type": "text", "text": text}]},
+            **stamp,
         },
     ]
 
@@ -276,6 +282,69 @@ def test_an_unrelated_session_in_the_same_project_is_not_followed(paned):
     _conversation(paned, "other.jsonl", _answer("b1", "someone else's"))
     _fire("%29", old, session_id="mine")
     assert panes.registered("%29", panes.server_key(SERVER)) == old
+
+
+def _btw_fork(paned, old_mtime_age, new_mtime_age):
+    """A `/btw` fork: the pane's conversation moves, and mtimes lie about it.
+
+    Claude Code keeps touching the abandoned file afterwards, so the caller sets
+    the two files' mtimes to whatever the filesystem would have shown. Only the
+    entry timestamps say which file the conversation is actually in. The fork
+    also drops one of the parent's entries, as a real `/btw` was seen to do.
+    """
+    shared = _answer("a1", "the first summary", at="2026-08-03T22:00:00.000Z")
+    dropped = _answer("a2", "a slash command", at="2026-08-03T22:05:00.000Z")
+    old = _conversation(paned, "old.jsonl", shared + dropped, age=old_mtime_age)
+    new = _conversation(
+        paned,
+        "new.jsonl",
+        shared + _answer("a3", "the newest summary", at="2026-08-03T22:30:00.000Z"),
+        age=new_mtime_age,
+    )
+    _fire("%29", old, session_id="old-session")
+    return old, new
+
+
+def test_a_fork_is_followed_even_when_the_abandoned_file_was_touched_later(paned):
+    # Claude Code advanced an abandoned transcript's mtime four minutes past its
+    # last entry, to within 34 ms of a write to the live file. Ranking the two by
+    # mtime put the pane back on the dead one, and prefix+S spoke a summary of
+    # work several turns old.
+    _, new = _btw_fork(paned, old_mtime_age=0, new_mtime_age=1)
+    assert panes.registered("%29", panes.server_key(SERVER)) == new
+
+
+def test_a_fork_is_followed_when_both_files_share_an_mtime(paned):
+    # The same collision, landing exactly on a tie rather than an inversion.
+    _, new = _btw_fork(paned, old_mtime_age=60, new_mtime_age=60)
+    assert panes.registered("%29", panes.server_key(SERVER)) == new
+
+
+def test_the_newest_summary_is_spoken_after_a_fork_that_touched_the_old_file(paned, monkeypatch):
+    # End to end, the way the user meets it: the hotkey must read the live file.
+    monkeypatch.setenv("TMUX", SERVER)
+    _btw_fork(paned, old_mtime_age=0, new_mtime_age=1)
+    assert transcript.speech_text(summarized=True, pane_id="%29") == "the newest summary"
+
+
+def test_a_fork_that_dropped_entries_is_still_followed(paned):
+    # A fork is not a superset of what it continues: the observed `/btw` dropped
+    # three of the parent's entries. Anchoring on the first uuid tolerates that;
+    # requiring the history to be a prefix would not.
+    old, new = _btw_fork(paned, old_mtime_age=600, new_mtime_age=0)
+    assert "a slash command" in open(old).read()
+    assert "a slash command" not in open(new).read()
+    assert panes.registered("%29", panes.server_key(SERVER)) == new
+
+
+def test_an_untimestamped_conversation_still_orders_by_mtime(paned):
+    # Nothing in a metadata-only stub says when it was written, so mtime remains
+    # the only evidence available and stays in use.
+    old = _conversation(paned, "old.jsonl", _answer("a1", "the first summary"), age=600)
+    history = _answer("a1", "the first summary")
+    new = _conversation(paned, "new.jsonl", history + _answer("a2", "newer"))
+    _fire("%29", old, session_id="old-session")
+    assert panes.registered("%29", panes.server_key(SERVER)) == new
 
 
 def test_answering_in_the_older_session_again_reclaims_the_pane(paned):

@@ -227,6 +227,48 @@ def _lineage_uuid(transcript) -> str | None:
     return None
 
 
+def _last_activity(transcript) -> float | None:
+    """When a transcript was last written to, by its entries' own clock.
+
+    File mtime does not answer this reliably. Claude Code keeps touching a file
+    the conversation has already left: after one `/btw` fork the abandoned
+    transcript's mtime advanced four minutes past its final entry, landing 34 ms
+    from a write to the live file. Order two files by mtime and the dead one can
+    come out on top, which puts the pane back on the stale summary this whole
+    path exists to avoid. The entries carry the timestamps that actually describe
+    the conversation, so they decide. A file with no timestamped entries -- a
+    metadata-only stub -- has nothing to go on and falls back to its mtime.
+    """
+    latest = None
+    try:
+        handle = open(transcript, encoding="utf-8")
+    except OSError:
+        return None
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                stamp = json.loads(line).get("timestamp")
+            except ValueError:
+                continue
+            if not isinstance(stamp, str):
+                continue
+            try:
+                moment = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if latest is None or moment > latest:
+                latest = moment
+    if latest is not None:
+        return latest
+    try:
+        return os.path.getmtime(transcript)
+    except OSError:
+        return None
+
+
 def _continued_in(transcript) -> str | None:
     """A newer transcript carrying on the conversation in `transcript`, or None.
 
@@ -241,25 +283,28 @@ def _continued_in(transcript) -> str | None:
     opens on the same uuid. Matching on that also keeps this one-directional the
     way the fork chain is, because answering in the older session again makes it
     the newer file and it stops being continued anywhere.
+
+    The anchor is the *first* uuid rather than the whole history, because a fork
+    does not copy the history exactly -- one observed `/btw` dropped three of the
+    parent's entries -- so a continuation is not a superset of what it continues.
     """
     anchor = _lineage_uuid(transcript)
     if not anchor:
         return None
-    try:
-        since = os.path.getmtime(transcript)
-    except OSError:
+    since = _last_activity(transcript)
+    if since is None:
         return None
     best = None
-    # `transcript` itself is excluded by the mtime test: `since` is its own.
+    # `transcript` itself is excluded by the recency test: `since` is its own.
     for candidate in glob.glob(str(Path(transcript).parent / "*.jsonl")):
-        try:
-            mtime = os.path.getmtime(candidate)
-        except OSError:
+        # Cheap check first: the uuid is on the candidate's first entry, while
+        # dating it means reading the whole file.
+        if _lineage_uuid(candidate) != anchor:
             continue
-        if mtime <= since or (best and mtime <= best[0]):
+        activity = _last_activity(candidate)
+        if activity is None or activity <= since or (best and activity <= best[0]):
             continue
-        if _lineage_uuid(candidate) == anchor:
-            best = (mtime, candidate)
+        best = (activity, candidate)
     return best[1] if best else None
 
 
